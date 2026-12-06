@@ -30,6 +30,9 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      - name: Install Python dependencies
+        run: python -m pip install requests
+
       - name: Download and upload video
         env:
           VIDEO_URL: ${{ inputs.cloudinary_url }}
