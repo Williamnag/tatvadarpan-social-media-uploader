@@ -1,22 +1,274 @@
-name: Tatvadarpan Social Media Uploader
+name: Tatvadarpan YouTube Cloud Uploader
 
 on:
   workflow_dispatch:
+    inputs:
+      cloudinary_url:
+        description: "Cloudinary video URL"
+        required: true
+        type: string
+      title:
+        description: "YouTube video title"
+        required: true
+        type: string
+      description:
+        description: "YouTube video description"
+        required: false
+        type: string
+      tags:
+        description: "Comma-separated YouTube tags"
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  initialize:
-    name: Initialize Cloud Uploader
+  youtube-upload:
+    name: Upload Video to YouTube
     runs-on: ubuntu-latest
+    timeout-minutes: 360
 
     steps:
-      - name: Initialize
+      - name: Download and upload video
+        env:
+          VIDEO_URL: ${{ inputs.cloudinary_url }}
+          VIDEO_TITLE: ${{ inputs.title }}
+          VIDEO_DESCRIPTION: ${{ inputs.description }}
+          VIDEO_TAGS: ${{ inputs.tags }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+
         run: |
-          echo "================================"
-          echo "TATVADARPAN SOCIAL UPLOADER"
-          echo "================================"
-          echo "Cloud runner initialized."
-          echo "Environment: Ubuntu"
-          echo "Status: Ready"
+          python - <<'PY'
+          import os
+          import time
+          import requests
+
+          VIDEO_PATH = "/tmp/youtube_video.mp4"
+          CHUNK_SIZE = 8 * 1024 * 1024
+          MAX_RETRIES = 8
+
+          def get_access_token():
+              response = requests.post(
+                  "https://oauth2.googleapis.com/token",
+                  data={
+                      "client_id": os.environ["YOUTUBE_CLIENT_ID"],
+                      "client_secret": os.environ["YOUTUBE_CLIENT_SECRET"],
+                      "refresh_token": os.environ["YOUTUBE_REFRESH_TOKEN"],
+                      "grant_type": "refresh_token",
+                  },
+                  timeout=60,
+              )
+              response.raise_for_status()
+              return response.json()["access_token"]
+
+          def download_video():
+              print("Downloading video from Cloudinary...")
+
+              with requests.get(
+                  os.environ["VIDEO_URL"],
+                  stream=True,
+                  timeout=(30, 180),
+              ) as response:
+                  response.raise_for_status()
+
+                  with open(VIDEO_PATH, "wb") as file:
+                      for chunk in response.iter_content(1024 * 1024):
+                          if chunk:
+                              file.write(chunk)
+
+              size = os.path.getsize(VIDEO_PATH)
+
+              if size == 0:
+                  raise RuntimeError("Downloaded video is empty.")
+
+              print(f"Download complete: {size} bytes")
+              return size
+
+          def create_session(token, size):
+              tags = [
+                  item.strip()
+                  for item in os.environ.get("VIDEO_TAGS", "").split(",")
+                  if item.strip()
+              ]
+
+              metadata = {
+                  "snippet": {
+                      "title": os.environ["VIDEO_TITLE"],
+                      "description": os.environ.get("VIDEO_DESCRIPTION", ""),
+                      "categoryId": "22",
+                      "tags": tags,
+                  },
+                  "status": {
+                      "privacyStatus": "public",
+                      "selfDeclaredMadeForKids": False,
+                  },
+              }
+
+              response = requests.post(
+                  "https://www.googleapis.com/upload/youtube/v3/videos",
+                  params={
+                      "uploadType": "resumable",
+                      "part": "snippet,status",
+                  },
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Content-Type": "application/json; charset=UTF-8",
+                      "X-Upload-Content-Type": "video/mp4",
+                      "X-Upload-Content-Length": str(size),
+                  },
+                  json=metadata,
+                  timeout=60,
+              )
+
+              response.raise_for_status()
+
+              session = response.headers.get("Location")
+
+              if not session:
+                  raise RuntimeError("YouTube did not return an upload session.")
+
+              return session
+
+          def check_progress(session, size):
+              response = requests.put(
+                  session,
+                  headers={
+                      "Content-Length": "0",
+                      "Content-Range": f"bytes */{size}",
+                  },
+                  data=b"",
+                  timeout=60,
+              )
+
+              if response.status_code in (200, 201):
+                  return response.json(), size
+
+              if response.status_code != 308:
+                  response.raise_for_status()
+
+              current_range = response.headers.get("Range")
+
+              if not current_range:
+                  return None, 0
+
+              offset = int(current_range.split("-")[-1]) + 1
+              return None, offset
+
+          def upload_video(session, size):
+              offset = 0
+              retries = 0
+
+              with open(VIDEO_PATH, "rb") as file:
+                  while offset < size:
+                      file.seek(offset)
+
+                      data = file.read(min(CHUNK_SIZE, size - offset))
+                      end = offset + len(data) - 1
+
+                      try:
+                          response = requests.put(
+                              session,
+                              headers={
+                                  "Content-Type": "video/mp4",
+                                  "Content-Length": str(len(data)),
+                                  "Content-Range": f"bytes {offset}-{end}/{size}",
+                              },
+                              data=data,
+                              timeout=(60, 300),
+                          )
+
+                      except requests.RequestException:
+                          response = None
+
+                      if response is not None:
+                          if response.status_code in (200, 201):
+                              return response.json()
+
+                          if response.status_code == 308:
+                              retries = 0
+                              current_range = response.headers.get("Range")
+                              offset = (
+                                  int(current_range.split("-")[-1]) + 1
+                                  if current_range else 0
+                              )
+                              print(f"Uploaded: {offset}/{size} bytes")
+                              continue
+
+                          if response.status_code not in (500, 502, 503, 504):
+                              response.raise_for_status()
+
+                      retries += 1
+
+                      if retries > MAX_RETRIES:
+                          raise RuntimeError("Upload failed after repeated retries.")
+
+                      print("Checking confirmed YouTube upload progress...")
+
+                      try:
+                          result, confirmed_offset = check_progress(session, size)
+
+                          if result:
+                              return result
+
+                          offset = confirmed_offset
+                          print(f"Resuming from byte {offset}")
+
+                      except requests.RequestException:
+                          print("Progress check failed; retrying...")
+                          time.sleep(min(2 ** retries, 60))
+
+              raise RuntimeError("Upload ended without YouTube confirmation.")
+
+          try:
+              for name in (
+                  "YOUTUBE_CLIENT_ID",
+                  "YOUTUBE_CLIENT_SECRET",
+                  "YOUTUBE_REFRESH_TOKEN",
+              ):
+                  if not os.environ.get(name):
+                      raise RuntimeError(f"Missing GitHub secret: {name}")
+
+              size = download_video()
+
+              print("Authenticating with YouTube...")
+              token = get_access_token()
+
+              print("Creating YouTube upload session...")
+              session = create_session(token, size)
+
+              print("Starting resumable YouTube upload...")
+              result = upload_video(session, size)
+
+              video_id = result["id"]
+              video_url = f"https://youtu.be/{video_id}"
+
+              print("\nYOUTUBE UPLOAD SUCCESSFUL")
+              print("Video ID:", video_id)
+              print("Video URL:", video_url)
+              print("Privacy: Public")
+
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  output.write(f"video_id={video_id}\n")
+                  output.write(f"video_url={video_url}\n")
+
+          finally:
+              if os.path.exists(VIDEO_PATH):
+                  os.remove(VIDEO_PATH)
+                  print("Temporary video deleted.")
+
+          PY
+
+      - name: Upload summary
+        if: success()
+        run: |
+          echo "## YouTube Upload Successful" >> "$GITHUB_STEP_SUMMARY"
+          echo "Video published with Public privacy." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report failure
+        if: failure()
+        run: |
+          echo "## YouTube Upload Failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "Check workflow logs for details." >> "$GITHUB_STEP_SUMMARY"
