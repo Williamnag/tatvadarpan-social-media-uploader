@@ -1,0 +1,22 @@
+name: Tatvadarpan Social Media Uploader
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  initialize:
+    name: Initialize Cloud Uploader
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Initialize
+        run: |
+          echo "================================"
+          echo "TATVADARPAN SOCIAL UPLOADER"
+          echo "================================"
+          echo "Cloud runner initialized."
+          echo "Environment: Ubuntu"
+          echo "Status: Ready"
