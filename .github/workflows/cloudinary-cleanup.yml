@@ -1,0 +1,106 @@
+name: Cloudinary 24 Hour Cleanup
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    name: Delete Expired Cloudinary Videos
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Install Cloudinary SDK
+        run: python -m pip install cloudinary
+
+      - name: Find and delete expired videos
+        env:
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import datetime, timedelta, timezone
+          import cloudinary
+          import cloudinary.api
+
+          cloudinary.config(
+              cloud_name=os.environ["CLOUDINARY_CLOUD_NAME"],
+              api_key=os.environ["CLOUDINARY_API_KEY"],
+              api_secret=os.environ["CLOUDINARY_API_SECRET"],
+              secure=True
+          )
+
+          TAG = "tatvadarpan_temp_24h"
+          cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+
+          print("Searching for tagged Cloudinary videos...")
+
+          assets = []
+          cursor = None
+
+          while True:
+              options = {
+                  "resource_type": "video",
+                  "max_results": 500
+              }
+
+              if cursor:
+                  options["next_cursor"] = cursor
+
+              result = cloudinary.api.resources_by_tag(TAG, **options)
+              assets.extend(result.get("resources", []))
+
+              cursor = result.get("next_cursor")
+              if not cursor:
+                  break
+
+          expired = []
+
+          for asset in assets:
+              created = datetime.fromisoformat(
+                  asset["created_at"].replace("Z", "+00:00")
+              )
+
+              if created.tzinfo is None:
+                  created = created.replace(tzinfo=timezone.utc)
+
+              if created <= cutoff:
+                  expired.append(asset["public_id"])
+
+          print(f"Tagged videos found: {len(assets)}")
+          print(f"Expired videos found: {len(expired)}")
+
+          if not expired:
+              print("Nothing to delete.")
+              exit(0)
+
+          for start in range(0, len(expired), 100):
+              batch = expired[start:start + 100]
+
+              result = cloudinary.api.delete_resources(
+                  batch,
+                  resource_type="video",
+                  type="upload",
+                  invalidate=True
+              )
+
+              deleted = result.get("deleted", {})
+              print(f"Deleted in batch: {sum(v == 'deleted' for v in deleted.values())}")
+
+              failed = {
+                  key: value for key, value in deleted.items()
+                  if value != "deleted"
+              }
+
+              if failed:
+                  raise RuntimeError(f"Some assets were not deleted: {failed}")
+
+          print("Cloudinary cleanup completed successfully.")
+          PY
