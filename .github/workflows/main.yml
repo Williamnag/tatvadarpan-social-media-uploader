@@ -126,7 +126,13 @@ jobs:
                   timeout=60,
               )
 
-              response.raise_for_status()
+              if not response.ok:
+                  print('YouTube API status:', response.status_code)
+                  try:
+                      print('YouTube API details:', response.json())
+                  except ValueError:
+                      print('YouTube API response:', response.text[:2000])
+                  response.raise_for_status()
 
               session = response.headers.get("Location")
 
